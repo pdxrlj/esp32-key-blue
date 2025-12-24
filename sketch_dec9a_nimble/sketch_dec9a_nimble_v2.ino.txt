@@ -1,0 +1,224 @@
+/**
+ * ESP32-S3 BLE HID Keyboard + HTTP API (ble-keyboard-mouse-client版本)
+ * 使用ble-keyboard-mouse-client库
+ * 
+ * 需要安装库：
+ * 1. WiFiManager (by tzapu)
+ * 2. ble-keyboard-mouse-client (by Maxime ANDRÉ) - 已安装
+ * 
+ * HTTP API:
+ * - GET /status - 获取状态
+ * - GET /key?key=KEY:SPACE - 发送按键
+ * - GET /key?key=hello - 发送文本
+ * - GET /reset - 重置WiFi配置
+ */
+
+#include "USB.h"
+#include <Preferences.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <WiFiManager.h>
+#include <BleKeyboard.h>
+
+#define TRIGGER_PIN 0
+#define LED_PIN 2
+
+WebServer httpServer(80);
+Preferences preferences;
+
+BleKeyboard bleKeyboard("ESP32-S3-KB", "Espressif");
+bool bt_connected = false;
+
+void handleStatus() {
+    String json = "{";
+    json += "\"bt\":" + String(bt_connected ? "1" : "0") + ",";
+    json += "\"ip\":\"" + WiFi.localIP().toString() + "\"}";
+    httpServer.send(200, "application/json", json);
+}
+
+bool handleKeyCommand(const String &cmd) {
+    if (!cmd.startsWith("KEY:")) return false;
+    
+    if (!bt_connected) {
+        Serial.println("BLE not connected!");
+        return false;
+    }
+
+    String keys = cmd.substring(4);
+    keys.toUpperCase();
+    keys.trim();
+    
+    Serial.printf("[%lu] Processing key: %s\n", millis(), keys.c_str());
+
+    // 标准方向键
+    if (keys == "UP") bleKeyboard.write(KEY_UP_ARROW);
+    else if (keys == "DOWN") bleKeyboard.write(KEY_DOWN_ARROW);
+    else if (keys == "LEFT") bleKeyboard.write(KEY_LEFT_ARROW);
+    else if (keys == "RIGHT") bleKeyboard.write(KEY_RIGHT_ARROW);
+    
+    // 标准功能键
+    else if (keys == "SPACE") bleKeyboard.write(' ');
+    else if (keys == "ENTER") bleKeyboard.write(KEY_RETURN);
+    else if (keys == "ESC") bleKeyboard.write(KEY_ESC);
+    else if (keys == "TAB") bleKeyboard.write(KEY_TAB);
+    else if (keys == "BACKSPACE") bleKeyboard.write(KEY_BACKSPACE);
+    else if (keys == "DELETE") bleKeyboard.write(KEY_DELETE);
+    
+    // F功能键
+    else if (keys == "F1") bleKeyboard.write(KEY_F1);
+    else if (keys == "F2") bleKeyboard.write(KEY_F2);
+    else if (keys == "F3") bleKeyboard.write(KEY_F3);
+    else if (keys == "F4") bleKeyboard.write(KEY_F4);
+    else if (keys == "F5") bleKeyboard.write(KEY_F5);
+    else if (keys == "F6") bleKeyboard.write(KEY_F6);
+    else if (keys == "F7") bleKeyboard.write(KEY_F7);
+    else if (keys == "F8") bleKeyboard.write(KEY_F8);
+    else if (keys == "F9") bleKeyboard.write(KEY_F9);
+    else if (keys == "F10") bleKeyboard.write(KEY_F10);
+    else if (keys == "F11") bleKeyboard.write(KEY_F11);
+    else if (keys == "F12") bleKeyboard.write(KEY_F12);
+    
+    else {
+        Serial.printf("Unknown key: %s\n", keys.c_str());
+        return false;
+    }
+    
+    Serial.printf("[%lu] Key command completed\n", millis());
+    return true;
+}
+
+void handleKey() {
+    if (!httpServer.hasArg("key")) {
+        httpServer.send(400, "application/json", "{\"error\":\"missing key parameter\"}");
+        return;
+    }
+    
+    String key = httpServer.arg("key");
+    Serial.printf("[%lu] HTTP RX: %s\n", millis(), key.c_str());
+    
+    if (!bt_connected) {
+        httpServer.send(503, "application/json", "{\"error\":\"BLE not connected\"}");
+        return;
+    }
+    
+    if (key.startsWith("KEY:")) {
+        bool success = handleKeyCommand(key);
+        if (success) {
+            httpServer.send(200, "application/json", "{\"status\":\"ok\"}");
+        } else {
+            httpServer.send(400, "application/json", "{\"error\":\"invalid key\"}");
+        }
+    } else {
+        // 发送文本
+        Serial.printf("[%lu] Typing text: %s\n", millis(), key.c_str());
+        bleKeyboard.print(key);
+        Serial.println("Text input completed");
+        httpServer.send(200, "application/json", "{\"status\":\"ok\"}");
+    }
+}
+
+void handleReset() {
+    httpServer.send(200, "application/json", "{\"ok\":1}");
+    delay(1000);
+    WiFiManager wm;
+    wm.resetSettings();
+    preferences.begin("cfg", false);
+    preferences.clear();
+    preferences.end();
+    ESP.restart();
+}
+
+void handleNotFound() {
+    httpServer.send(404, "application/json", "{\"err\":1}");
+}
+
+void setup() {
+    USB.begin();
+    Serial.begin(115200);
+    delay(3000);
+
+    Serial.println("\n=====================================");
+    Serial.println("  ESP32-S3 BLE Keyboard v7.0");
+    Serial.println("  ble-keyboard-mouse-client");
+    Serial.println("=====================================\n");
+
+    pinMode(TRIGGER_PIN, INPUT_PULLUP);
+    pinMode(LED_PIN, OUTPUT);
+    digitalWrite(LED_PIN, LOW);
+
+    // 工厂重置检查
+    if (digitalRead(TRIGGER_PIN) == LOW) {
+        delay(3000);
+        if (digitalRead(TRIGGER_PIN) == LOW) {
+            Serial.println("Factory Reset...");
+            WiFiManager wm;
+            wm.resetSettings();
+            preferences.begin("cfg", false);
+            preferences.clear();
+            preferences.end();
+            ESP.restart();
+        }
+    }
+
+    // WiFi配网
+    Serial.println("Starting WiFi...");
+    WiFiManager wm;
+    wm.setConfigPortalTimeout(180);
+
+    if (!wm.autoConnect("ESP32-S3-KB", "12345678")) {
+        ESP.restart();
+    }
+
+    Serial.print("WiFi IP: ");
+    Serial.println(WiFi.localIP());
+
+    // HTTP服务器
+    httpServer.on("/status", HTTP_GET, handleStatus);
+    httpServer.on("/key", HTTP_GET, handleKey);
+    httpServer.on("/reset", HTTP_GET, handleReset);
+    httpServer.on("/reset", HTTP_POST, handleReset);
+    httpServer.onNotFound(handleNotFound);
+    httpServer.begin();
+    Serial.println("HTTP Server started");
+
+    // 启动BLE键盘
+    Serial.println("\nStarting BLE Keyboard...");
+    bleKeyboard.begin();
+    Serial.println("BLE Keyboard started!");
+    
+    Serial.println("\n=== System Ready ===");
+    Serial.println("Device Name: ESP32-S3-KB");
+    Serial.printf("HTTP API: http://%s/key?key=\n", WiFi.localIP().toString().c_str());
+    Serial.println("\nPlease search for 'ESP32-S3-KB' in Bluetooth settings");
+    Serial.println("=====================================\n");
+}
+
+void loop() {
+    httpServer.handleClient();
+    
+    // 检查连接状态
+    static bool lastConnected = false;
+    bool connected = bleKeyboard.isConnected();
+    
+    if (connected != lastConnected) {
+        lastConnected = connected;
+        bt_connected = connected;
+        digitalWrite(LED_PIN, connected ? HIGH : LOW);
+        if (connected) {
+            Serial.println("\n>>> BLE Connected! <<<\n");
+        } else {
+            Serial.println("\n>>> BLE Disconnected! <<<\n");
+        }
+    }
+    
+    // 定期打印状态
+    static unsigned long lastStatusPrint = 0;
+    if (millis() - lastStatusPrint > 30000) {
+        lastStatusPrint = millis();
+        Serial.printf("[STATUS] BLE: %s, WiFi: %s\n", 
+                      bt_connected ? "OK" : "NO",
+                      WiFi.status() == WL_CONNECTED ? "OK" : "NO");
+    }
+    
+    delay(10);
+}
